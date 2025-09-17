@@ -1,2 +1,9 @@
 #[derive(Debug, PartialEq)]
-pub enum BBSError {}
+pub enum BBSError {
+    InvalidInput,
+    CommitmentError,
+    SignatureError,
+    HashError,
+    NoStoredState,
+    ProofGenerationError,
+}

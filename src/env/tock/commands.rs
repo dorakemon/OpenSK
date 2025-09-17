@@ -13,12 +13,16 @@
 // limitations under the License.
 
 use super::TockEnv;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use arrayref::array_ref;
 use bbs::{
     generate_link_secret_commitment, generate_proof, BBSCommitmentBlindFactor, BBSPublicKey,
     BBSSignature, LinkSecret,
+    // New device-separated functions
+    commit_usk, commit_for_proof, respond_for_proof, 
+    get_issuance_blind,
 };
 use core::convert::TryFrom;
 use libtock_platform::Syscalls;
@@ -44,6 +48,10 @@ const VENDOR_COMMAND_UPGRADE: u8 = 0x42;
 const VENDOR_COMMAND_UPGRADE_INFO: u8 = 0x43;
 const VENDOR_COMMAND_BBS_COMMITMENT: u8 = 0x50;
 const VENDOR_COMMAND_BBS_PROOF: u8 = 0x51;
+// New device-separated BBS+ commands
+const VENDOR_COMMAND_BBS_COMMITMENT_NEW: u8 = 0x60;
+const VENDOR_COMMAND_BBS_DEVICE_PROOF_COMMIT: u8 = 0x61;
+const VENDOR_COMMAND_BBS_DEVICE_PROOF_RESPOND: u8 = 0x62;
 
 pub fn process_vendor_command<
     S: Syscalls,
@@ -53,10 +61,10 @@ pub fn process_vendor_command<
     bytes: &[u8],
     channel: Channel,
 ) -> Option<Vec<u8>> {
-    #[cfg(feature = "vendor_hid")]
-    if matches!(channel, Channel::MainHid(_)) {
-        return None;
-    }
+    // #[cfg(feature = "vendor_hid")]
+    // if matches!(channel, Channel::MainHid(_)) {
+    //     return None;
+    // }
     process_cbor(env, bytes, channel).unwrap_or_else(|e| Some(vec![e as u8]))
 }
 
@@ -94,6 +102,36 @@ fn process_cbor<S: Syscalls, C: platform::subscribe::Config + platform::allow_ro
             #[cfg(not(feature = "std"))]
             check_user_presence(env, channel)?;
             let response = process_vendor_bbs_proof(env, params)?;
+            Ok(Some(encode_cbor(response.into())))
+        }
+        VENDOR_COMMAND_BBS_COMMITMENT_NEW => {
+            let decoded_cbor = cbor_read(&bytes[1..])?;
+            destructure_cbor_map! {
+                let {
+                    1 => nonce_i,
+                } = extract_map(decoded_cbor)?;
+            }
+            let nonce_i = extract_byte_string(ok_or_missing(nonce_i)?)?;
+            #[cfg(not(feature = "std"))]
+            check_user_presence(env, channel)?;
+            let response = process_vendor_bbs_commitment_new(env, &nonce_i)?;
+            Ok(Some(encode_cbor(response.into())))
+        }
+        VENDOR_COMMAND_BBS_DEVICE_PROOF_COMMIT => {
+            #[cfg(not(feature = "std"))]
+            check_user_presence(env, channel)?;
+            let response = process_vendor_bbs_device_proof_commit(env)?;
+            Ok(Some(encode_cbor(response.into())))
+        }
+        VENDOR_COMMAND_BBS_DEVICE_PROOF_RESPOND => {
+            let decoded_cbor = cbor_read(&bytes[1..])?;
+            destructure_cbor_map! {
+                let {
+                    1 => challenge_c,
+                } = extract_map(decoded_cbor)?;
+            }
+            let challenge_c = extract_byte_string(ok_or_missing(challenge_c)?)?;
+            let response = process_vendor_bbs_device_proof_respond(env, &challenge_c)?;
             Ok(Some(encode_cbor(response.into())))
         }
         _ => Ok(None),
@@ -260,6 +298,84 @@ fn process_vendor_bbs_proof<
     Ok(VendorBBSProofResponse {
         proof_bytes: proof.to_bytes().to_vec(),
         // proof_bytes: link_secret.to_bytes().to_vec(),
+    })
+}
+
+fn process_vendor_bbs_commitment_new<
+    S: Syscalls,
+    C: platform::subscribe::Config + platform::allow_ro::Config,
+>(
+    env: &mut TockEnv<S, C>,
+    nonce_i: &[u8],
+) -> Result<VendorBBSCommitmentNewResponse, Ctap2StatusCode> {
+    // Get usk from attestation store (currently stored as link_secret)
+    let usk = {
+        let attestation_store = env.attestation_store();
+        attestation_store
+            .get(&attestation_store::Id::Batch)?
+            .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?
+            .link_secret
+    };
+    
+    // Call commit_usk with random issue_id and r generation
+    let output = {
+        let rng = env.rng();
+        commit_usk(rng, &usk.to_bytes(), nonce_i)
+            .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?
+    };
+    
+    Ok(VendorBBSCommitmentNewResponse {
+        issue_id: output.issue_id,
+        commitment: output.commitment,
+        proof: output.proof,
+    })
+}
+
+fn process_vendor_bbs_device_proof_commit<
+    S: Syscalls,
+    C: platform::subscribe::Config + platform::allow_ro::Config,
+>(
+    env: &mut TockEnv<S, C>,
+) -> Result<VendorBBSDeviceProofCommitResponse, Ctap2StatusCode> {
+    let output = {
+        let rng = env.rng();
+        commit_for_proof(rng)
+            .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?
+    };
+    
+    Ok(VendorBBSDeviceProofCommitResponse {
+        challenge_d: output.challenge_d.to_vec(),
+        h0_usk_tilde: output.h0_usk_tilde,
+        hc_r_tilde: output.hc_r_tilde,
+    })
+}
+
+fn process_vendor_bbs_device_proof_respond<
+    S: Syscalls,
+    C: platform::subscribe::Config + platform::allow_ro::Config,
+>(
+    env: &mut TockEnv<S, C>,
+    challenge_c: &[u8],
+) -> Result<VendorBBSDeviceProofRespondResponse, Ctap2StatusCode> {
+    // Get usk from attestation store
+    let usk = {
+        let attestation_store = env.attestation_store();
+        attestation_store
+            .get(&attestation_store::Id::Batch)?
+            .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?
+            .link_secret
+    };
+    
+    // Get stored r value
+    let r = get_issuance_blind()
+        .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+    
+    let (usk_hat, r_hat) = respond_for_proof(&usk.to_bytes(), &r, challenge_c)
+        .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+    
+    Ok(VendorBBSDeviceProofRespondResponse {
+        usk_hat,
+        r_hat,
     })
 }
 
@@ -498,6 +614,74 @@ impl From<VendorBBSProofResponse> for cbor::Value {
 
         cbor_map_options! {
             0x01 => proof_bytes,
+        }
+    }
+}
+
+// New response structures for device-separated BBS+
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct VendorBBSCommitmentNewResponse {
+    pub issue_id: String,
+    pub commitment: Vec<u8>,
+    pub proof: Vec<u8>,
+}
+
+impl From<VendorBBSCommitmentNewResponse> for cbor::Value {
+    fn from(response: VendorBBSCommitmentNewResponse) -> Self {
+        let VendorBBSCommitmentNewResponse {
+            issue_id,
+            commitment,
+            proof,
+        } = response;
+
+        cbor_map_options! {
+            0x01 => issue_id,
+            0x02 => commitment,
+            0x03 => proof,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct VendorBBSDeviceProofCommitResponse {
+    pub challenge_d: Vec<u8>,
+    pub h0_usk_tilde: Vec<u8>,
+    pub hc_r_tilde: Vec<u8>,
+}
+
+impl From<VendorBBSDeviceProofCommitResponse> for cbor::Value {
+    fn from(response: VendorBBSDeviceProofCommitResponse) -> Self {
+        let VendorBBSDeviceProofCommitResponse {
+            challenge_d,
+            h0_usk_tilde,
+            hc_r_tilde,
+        } = response;
+
+        cbor_map_options! {
+            0x01 => challenge_d,
+            0x02 => h0_usk_tilde,
+            0x03 => hc_r_tilde,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct VendorBBSDeviceProofRespondResponse {
+    pub usk_hat: Vec<u8>,
+    pub r_hat: Vec<u8>,
+}
+
+impl From<VendorBBSDeviceProofRespondResponse> for cbor::Value {
+    fn from(response: VendorBBSDeviceProofRespondResponse) -> Self {
+        let VendorBBSDeviceProofRespondResponse {
+            usk_hat,
+            r_hat,
+        } = response;
+
+        cbor_map_options! {
+            0x01 => usk_hat,
+            0x02 => r_hat,
         }
     }
 }

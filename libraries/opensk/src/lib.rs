@@ -106,12 +106,14 @@ impl<E: Env> Ctap<E> {
             #[cfg(feature = "vendor_hid")]
             Transport::VendorHid => {
                 let is_disabled = self.hid.has_channel_lock(&mut self.env);
-                self.vendor_hid.process_hid_packet(
-                    &mut self.env,
-                    packet,
-                    is_disabled,
-                    &mut self.state,
-                )
+                // self.vendor_hid.process_hid_packet(
+                //     &mut self.env,
+                //     packet,
+                //     is_disabled,
+                //     &mut self.state,
+                // )
+                self.hid
+                    .process_hid_packet(&mut self.env, packet, is_disabled, &mut self.state)
             }
         }
     }
